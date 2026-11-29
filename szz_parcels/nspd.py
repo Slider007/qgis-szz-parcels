@@ -50,11 +50,15 @@ HEADERS = (
     (b"sec-ch-ua-mobile", b"?0"),
     (b"sec-ch-ua-platform", b'"macOS"'),
 )
-# 597 и 429 — защита отбивает всплеск, следом пропускает; 500 — обычно «слишком большая область»
-RETRY_STATUSES = (429, 502, 503, 504, 597)
+# 597 и 429 — защита отбивает всплеск, следом пропускает; 0 — обрыв связи или ошибка прокси;
+# 500 — обычно «слишком большая область». Как в pynspd: ошибка с кодом 400104 в теле или
+# ответ 200 не в JSON — тоже «слишком большая», область делится на четверти.
+RETRY_STATUSES = (0, 429, 502, 503, 504, 597)
 TOO_BIG_STATUSES = (413, 500)
-MAX_ATTEMPTS = 3
-RETRY_DELAY_S = 3.0
+TOO_BIG_CODE = b'"code":400104'
+TIMED_OUT = -1  # НСПД не ответил за TIMEOUT_MS — не повторяем, иначе ожидание втрое дольше
+MAX_ATTEMPTS = 4
+RETRY_DELAY_S = 2.0  # пауза растёт: 2, 4, 6 с
 TIMEOUT_MS = 60000
 MAX_SPLIT = 4  # область делится на 4 части не глубже — до 256 запросов
 
@@ -66,6 +70,7 @@ class NspdError(Exception):
 def payload(area_wgs84, category=CATEGORY):
     """Тело запроса: область — GeoJSON в EPSG:4326."""
     geometry = json.loads(area_wgs84.asJson(7))
+    geometry["crs"] = {"type": "name", "properties": {"name": "EPSG:4326"}}  # как в pynspd
     return {"categories": [{"id": category}],
             "geom": {"type": "FeatureCollection",
                      "features": [{"type": "Feature", "geometry": geometry, "properties": {}}]}}
@@ -78,7 +83,7 @@ def _ca_certificates():
 
 
 def post(body, feedback=None, url=None):
-    """(код HTTP или 0 при обрыве, тело ответа). Один запрос, без повторов.
+    """(код HTTP, 0 при обрыве или TIMED_OUT, тело ответа). Один запрос, без повторов.
     body None — GET по url (поиск по номеру), иначе POST области."""
     manager = QNetworkAccessManager()
     proxy = QgsNetworkAccessManager.instance().proxy()
@@ -100,7 +105,8 @@ def post(body, feedback=None, url=None):
     reply.finished.connect(loop.quit)
     timer = QTimer()
     timer.setSingleShot(True)
-    timer.timeout.connect(reply.abort)
+    timed_out = []
+    timer.timeout.connect(lambda: (timed_out.append(True), reply.abort()))
     timer.start(TIMEOUT_MS)
     tick = QTimer()  # отмена из окна хода расчёта
     tick.timeout.connect(lambda: feedback is not None and feedback.isCanceled() and reply.abort())
@@ -112,7 +118,7 @@ def post(body, feedback=None, url=None):
     status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute) or 0
     data = bytes(reply.readAll()) if reply.isOpen() else b""  # оборванный ответ не читается
     reply.deleteLater()
-    return int(status), data
+    return (TIMED_OUT if timed_out else int(status)), data
 
 
 # Тесты подменяют запрос и паузу между повторами
@@ -138,17 +144,20 @@ def _request(area_wgs84, feedback, url=None, category=CATEGORY):
                     answer = answer.get("data") or {}
                 return answer.get("features") or []
             except (ValueError, AttributeError):
+                if not url:  # не JSON на большую область — НСПД не справился с ней
+                    return None
                 raise NspdError("НСПД прислал ответ, который не удалось прочитать. "
                                 "Повторите загрузку через минуту.")
         if status == 204 or (url and status == 404):  # 404 поиска — номер не найден
             return []
-        if status in TOO_BIG_STATUSES:
+        if not url and (status in TOO_BIG_STATUSES or (status >= 400 and TOO_BIG_CODE in
+                                                         data.replace(b" ", b""))):
             return None
         if status in RETRY_STATUSES and attempt + 1 < MAX_ATTEMPTS:
-            SLEEP(RETRY_DELAY_S)
+            SLEEP(RETRY_DELAY_S * (attempt + 1))
             continue
         break
-    if status == 0:
+    if status in (0, TIMED_OUT):
         raise NspdError("НСПД не отвечает. Он доступен только из России: проверьте интернет; "
                         "если включён VPN на зарубежный адрес — отключите его.")
     if status in (403, 597, 429):

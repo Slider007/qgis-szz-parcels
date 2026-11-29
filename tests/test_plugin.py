@@ -901,9 +901,10 @@ class FakeNspd:
     """Подставной НСПД: участки PARCELS, пересекающие присланную область, в EPSG:3857 —
     в формате настоящего ответа intersects (properties.interactionId, properties.options)."""
 
-    def __init__(self, statuses=(), too_big_area_m2=None):
+    def __init__(self, statuses=(), too_big_area_m2=None, too_big_answer=(500, b"")):
         self.statuses = list(statuses)  # коды, которые вернуть до нормального ответа
-        self.too_big = too_big_area_m2   # область больше — ответ 500
+        self.too_big = too_big_area_m2   # область больше — ответ too_big_answer
+        self.too_big_answer = too_big_answer
         self.calls = []
         to_web = self.to_web = QgsCoordinateTransform(QgsCoordinateReferenceSystem(CRS),
                                                       QgsCoordinateReferenceSystem("EPSG:3857"), QgsProject.instance())
@@ -971,7 +972,7 @@ class FakeNspd:
             metric.transform(QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"),
                                                     QgsCoordinateReferenceSystem(CRS), QgsProject.instance()))
             if metric.area() > self.too_big:
-                return 500, b""
+                return self.too_big_answer
         found = []
         for f in self.features:
             g = nspd.geometry(f["geometry"])
@@ -1092,6 +1093,30 @@ class NspdTest(unittest.TestCase):
         use_nspd(FakeNspd())
         whole, _, _ = run_nspd(distance=100, name="нспд_целиком.gpkg")
         self.assertEqual(result["COUNT"], whole["COUNT"])
+
+    def test_too_big_by_code_or_not_json(self):
+        """Как в pynspd: 400104 в теле ошибки и ответ 200 не в JSON — делить область."""
+        use_nspd(FakeNspd())
+        whole, _, _ = run_nspd(distance=100, name="нспд_целиком.gpkg")
+        for answer in ((502, b'{"code": 400104, "message": "too many"}'), (200, b"<html>")):
+            fake = use_nspd(FakeNspd(too_big_area_m2=30000, too_big_answer=answer))
+            result, _, _ = run_nspd(distance=100)
+            self.assertGreater(len(fake.calls), 4, answer)
+            self.assertEqual(result["COUNT"], whole["COUNT"], answer)
+
+    def test_retry_after_connection_error_not_timeout(self):
+        fake = use_nspd(FakeNspd(statuses=[0, 0]))  # обрыв или ошибка прокси — повтор
+        result, _, _ = run_nspd()
+        self.assertGreater(result["COUNT"], 0)
+        self.assertEqual(len(fake.calls), 3)
+        fake = use_nspd(FakeNspd(statuses=[nspd.TIMED_OUT]))  # не дождались — сразу сказать
+        with self.assertRaisesRegex(Exception, "НСПД не отвечает"):
+            run_nspd()
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_payload_names_crs(self):
+        body = nspd.payload(QgsGeometry.fromWkt("POLYGON((37.7 44.7, 37.8 44.7, 37.8 44.8, 37.7 44.7))"))
+        self.assertEqual(body["geom"]["features"][0]["geometry"]["crs"]["properties"]["name"], "EPSG:4326")
 
     def test_real_request_over_http(self):
         """nspd.post по-настоящему: заголовки браузера, JSON-тело, код и тело ответа."""
