@@ -12,6 +12,7 @@ from qgis.core import (
     QgsProject,
     QgsVectorLayer,
 )
+from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QUrl
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon
 from qgis.PyQt.QtWidgets import QPushButton
@@ -85,7 +86,9 @@ class SzzParcelsPlugin:
         if self.dialog is not None:
             self.dialog.cleanup()
             self.dialog.close()
-            self.dialog.deleteLater()
+            # сразу, не deleteLater: отложенное удаление после закрытия главного окна
+            # роняло QGIS 4 в ~QDialog (тест test_button_and_menu, 29.11.2026)
+            sip.delete(self.dialog)
             self.dialog = None
         if self.action:
             altan_toolbar.remove_from_menu(self.iface, self.action)
