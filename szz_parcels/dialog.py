@@ -1,4 +1,6 @@
-"""Окно «Реестр участков в СЗЗ»: выбор слоёв, вопрос о зонах, подсветка на карте."""
+"""Панель «Реестр участков в СЗЗ» справа от карты: выбор слоёв, вопрос о зонах, подсветка на карте.
+
+Панель (QDockWidget), а не окно: карта при ней доступна — можно выделять и рисовать (пожелание 08.12.2026)."""
 
 import datetime
 import os
@@ -34,8 +36,7 @@ from qgis.PyQt.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
+    QDockWidget,
     QDoubleSpinBox,
     QSpinBox,
     QFormLayout,
@@ -46,6 +47,7 @@ from qgis.PyQt.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -56,7 +58,7 @@ from qgis.PyQt.QtWidgets import (
 from . import core
 
 SETTINGS = "szz_parcels/"
-MIN_WIDTH = 560
+TITLE = "Реестр участков в СЗЗ"
 OUTPUT_FOLDER = "Карты СЗЗ"
 ALL, SELECTED, LIST = 0, 1, 2
 INSIDE_COLOR = QColor(214, 39, 40)
@@ -80,14 +82,18 @@ def _layer_filter(*names):
     return result
 
 
-class SzzDialog(QDialog):
-    def __init__(self, iface, run_callback, nspd_callback=None, parent=None, enterprise_callback=None):
-        super().__init__(parent or iface.mainWindow())
+class SzzDialog(QDockWidget):
+    def __init__(self, iface, run_callback, nspd_callback=None, parent=None, enterprise_callback=None,
+                 stop_callback=None):
+        super().__init__(TITLE, parent or iface.mainWindow())
         self.iface = iface
         self.run_callback = run_callback
         self.nspd_callback = nspd_callback
         self.enterprise_callback = enterprise_callback
-        self.setWindowTitle("Реестр участков в СЗЗ")
+        self.stop_callback = stop_callback
+        self.running = False
+        self.setObjectName("SzzParcelsDock")  # QGIS запоминает место панели между запусками
+        self.setWindowTitle(TITLE)
         self._connected = []  # (слой, сигнал) — отключаются при смене слоя и закрытии
         self._bands = []
         self.error = None
@@ -105,8 +111,10 @@ class SzzDialog(QDialog):
     # ------------------------------------------------------------ окно
 
     def _build(self):
-        outer = QVBoxLayout(self)
-        # содержимое — в прокрутке: на ноутбуке окно с вопросом о зонах не уходит за край экрана
+        container = QWidget()
+        self.setWidget(container)
+        outer = QVBoxLayout(container)
+        # содержимое — в прокрутке, внизу всегда видны итог, ход расчёта и кнопки
         self.body = QWidget()
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -124,7 +132,7 @@ class SzzDialog(QDialog):
         self.enterprise.setAllowEmptyLayer(True)  # не угадана — пусто, а не первый слой списка
         form.addRow("Граница предприятия:", self.enterprise)
         self.enterprise_selected = QCheckBox("только выделенные объекты")
-        form.addRow("", self.enterprise_selected)
+        form.addRow(self.enterprise_selected)  # галочки — на всю ширину: длинные подписи не раздувают панель
         # граница — участок ЕГРН по номеру (пожелание 2026-10-25, как в «поиске по кадастровому номеру»)
         self.enterprise_cad = QLineEdit()
         self.enterprise_cad.setPlaceholderText("23:43:0000000:123, можно несколько через запятую")
@@ -144,7 +152,7 @@ class SzzDialog(QDialog):
                                 "адрес — в Word и в XML для ЕГРН (с кодами ФИАС, ОКАТО, ОКТМО)")
         form.addRow("Выписка ЕГРН (XML):", self.extract)
         self.same = QCheckBox("СЗЗ без слоя — от границы предприятия")
-        form.addRow("", self.same)
+        form.addRow(self.same)
         self.szz_width = QDoubleSpinBox()
         self.szz_width.setRange(0, 100000)
         self.szz_width.setDecimals(0)
@@ -167,7 +175,7 @@ class SzzDialog(QDialog):
                                "том же расстоянии от предприятия, углы скруглены. СЗЗ с разным "
                                "размером по сторонам не сглаживается.")
         self.smooth.setChecked(_settings_value("smooth", False, bool))
-        form.addRow("", self.smooth)
+        form.addRow(self.smooth)
         self.szz_points = QSpinBox()
         self.szz_points.setRange(0, 10000)
         self.szz_points.setSpecialValueText("без ограничения")
@@ -232,7 +240,7 @@ class SzzDialog(QDialog):
         self.nspd_terr = QCheckBox("загружать с НСПД и территориальные зоны (ПЗЗ)")
         self.nspd_terr.setChecked(_settings_value("nspd_terr", True, bool))
         self.nspd_terr.toggled.connect(self._remember)
-        form.addRow("", self.nspd_terr)
+        form.addRow(self.nspd_terr)
         self.distance = QDoubleSpinBox()
         self.distance.setRange(0, 100000)
         self.distance.setDecimals(0)
@@ -242,7 +250,7 @@ class SzzDialog(QDialog):
         form.addRow("Искать за границей СЗЗ до:", self.distance)
         self.share = QCheckBox("указывать долю участка в СЗЗ, %")
         self.share.setChecked(_settings_value("share", True, bool))
-        form.addRow("", self.share)
+        form.addRow(self.share)
         self.direction = QCheckBox("указывать направление от предприятия (румб)")
         self.direction.setChecked(_settings_value("direction", True, bool))
         self.direction_from = QComboBox()
@@ -252,14 +260,14 @@ class SzzDialog(QDialog):
         self.direction.toggled.connect(self.direction_from.setEnabled)
         self.direction.toggled.connect(self._remember)
         self.direction_from.currentIndexChanged.connect(self._remember)
-        form.addRow("", self.direction)
+        form.addRow(self.direction)
         form.addRow("Направление считать:", self.direction_from)
         self.normed = QCheckBox("отмечать нормируемые территории (жильё, сады, отдых, школы, больницы)")
         self.normed.setToolTip("По ВРИ по документу, перечень — СанПиН 2.2.1/2.1.1.1200-03, п. 5.1. "
                                "Столбец в таблицах и отдельный слой нормируемых территорий в СЗЗ.")
         self.normed.setChecked(_settings_value("normed", True, bool))
         self.normed.toggled.connect(self._remember)
-        form.addRow("", self.normed)
+        form.addRow(self.normed)
         layout.addWidget(box)
 
         # допуски расхождения границ: свёрнуто, значения запоминаются
@@ -330,18 +338,26 @@ class SzzDialog(QDialog):
         self._update_xml()
         layout.addWidget(box)
 
+        layout.addStretch(1)  # группы прижаты кверху: скрытый вопрос о зонах не оставляет пустот
+
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.RichText)
         outer.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        outer.addWidget(self.progress)
 
-        buttons = QDialogButtonBox()
-        self.run_button = buttons.addButton("Сформировать",
-                                            QDialogButtonBox.ButtonRole.AcceptRole)
-        close = buttons.addButton("Закрыть", QDialogButtonBox.ButtonRole.RejectRole)
-        close.clicked.connect(self.close)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.run_button = QPushButton("Сформировать")
+        self.close_button = QPushButton("Закрыть")
+        buttons.addWidget(self.run_button)
+        buttons.addWidget(self.close_button)
+        self.close_button.clicked.connect(self.close)
         self.run_button.clicked.connect(self._run)
-        outer.addWidget(buttons)
+        outer.addLayout(buttons)
 
         self.enterprise.layerChanged.connect(self._layers_changed)
         self.szz.layerChanged.connect(self._layers_changed)
@@ -612,9 +628,9 @@ class SzzDialog(QDialog):
         """Загрузка с НСПД нужна граница и СЗЗ (или «совпадает с границей»), слой участков — нет."""
         ready = self.enterprise.currentLayer() is not None and (
             self.same.isChecked() or self.szz.currentLayer() is not None)
-        self.nspd_button.setEnabled(ready and self.nspd_callback is not None)
+        self.nspd_button.setEnabled(ready and self.nspd_callback is not None and not self.running)
         # номер не узнан — кнопка всё равно нажимается и объясняет формат, а не молчит серой
-        self.cad_button.setEnabled(self.enterprise_callback is not None
+        self.cad_button.setEnabled(self.enterprise_callback is not None and not self.running
                                    and bool(self.enterprise_cad.text().strip()))
 
     def _new_file(self, name):
@@ -688,20 +704,10 @@ class SzzDialog(QDialog):
                 for key, (path, auto) in chosen.items()}
 
     def _fit(self):
-        """Размер окна по содержимому: ширина — чтобы подписи не обрезались, высота — без
-        пустого места, но не выше экрана (остальное — прокруткой)."""
-        self.body.adjustSize()
+        """Панель не уже содержимого — подписи галочек не обрезаются; высоту держит QGIS,
+        лишнее — прокруткой."""
         bar = self.scroll.verticalScrollBar().sizeHint().width()
         self.scroll.setMinimumWidth(self.body.minimumSizeHint().width() + bar)
-        layout = self.layout()
-        layout.activate()
-        outside = self.sizeHint().height() - self.scroll.sizeHint().height()
-        wanted = outside + self.body.sizeHint().height() + 2 * self.scroll.frameWidth()
-        screen = self.screen() if hasattr(self, "screen") else None
-        if screen is not None:
-            wanted = min(wanted, screen.availableGeometry().height() - 60)
-        width = max(MIN_WIDTH, self.minimumSizeHint().width(), self.width() if self.isVisible() else 0)
-        self.resize(width, wanted)
 
     # ------------------------------------------------------------ выбор → расчёт
 
@@ -838,15 +844,10 @@ class SzzDialog(QDialog):
                 self._preview()
             except ValueError as e:
                 self.error = str(e)
-        self.run_button.setEnabled(self.error is None)
+        self.run_button.setEnabled(self.running or self.error is None)  # «Остановить» — всегда
         if self.error:
             # без жёсткого цвета: тёмно-красный не читается в тёмной теме QGIS
             self.status.setText("⚠ <b>{}</b>".format(self.error))
-        # строка итога выросла или сжалась (1–3 строки) — подогнать окно, иначе лишняя прокрутка
-        height = self.status.heightForWidth(self.status.width()) if self.status.width() else 0
-        if height != getattr(self, "_status_height", None):
-            self._status_height = height
-            self._fit()
 
     def _geometries(self, features, layer_crs, work_crs):
         transform = None
@@ -930,6 +931,10 @@ class SzzDialog(QDialog):
     # ------------------------------------------------------------ запуск и закрытие
 
     def _run(self):
+        if self.running:
+            if self.stop_callback is not None:
+                self.stop_callback()
+            return
         self.update_preview()
         if self.error:
             return
@@ -942,12 +947,31 @@ class SzzDialog(QDialog):
             project.writeEntry("szz_parcels", key, layer.id() if layer else "")
         self.run_callback(self.parameters(), self)
 
+    def set_running(self, running, description=""):
+        """Идёт фоновая задача: «Сформировать» становится «Остановить», виден ход; загрузки с НСПД
+        на это время недоступны."""
+        self.running = running
+        self.run_button.setText("Остановить" if running else "Сформировать")
+        self.progress.setVisible(running)
+        self.progress.setValue(0)
+        self.progress.setFormat("{} — %p%".format(description) if description else "%p%")
+        if running:
+            self.run_button.setEnabled(True)
+            self.nspd_button.setEnabled(False)
+            self.cad_button.setEnabled(False)
+        else:
+            self.run_button.setEnabled(self.error is None)
+            self.update_nspd_button()
+
+    def set_progress(self, value):
+        self.progress.setValue(int(value))
+
     def showEvent(self, event):
         super().showEvent(event)
         self._layers_changed()  # подключить сигналы слоёв и подсветить заново
 
     def hideEvent(self, event):
-        # и «Закрыть», и Esc, и крестик окна: подсветка не должна остаться на карте
+        # и «Закрыть», и крестик панели, и вкладка другой панели поверх: подсветка не остаётся на карте
         self.cleanup()
         self._remember()
         super().hideEvent(event)

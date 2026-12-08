@@ -13,7 +13,7 @@ from qgis.core import (
     QgsVectorLayer,
 )
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import QUrl
+from qgis.PyQt.QtCore import Qt, QUrl
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon
 from qgis.PyQt.QtWidgets import QPushButton
 
@@ -81,11 +81,18 @@ class SzzParcelsPlugin:
 
     def unload(self):
         if self._running is not None:
-            self._running[0].cancel()
+            # задача держит контекст и feedback по ссылке, без владения: стоило Python их удалить при
+            # живой задаче — QGIS 4 падал (Segmentation fault, 08.12.2026). Отменить, дождаться, а ссылки
+            # отдать самой задаче — на случай, если она не уложится в ожидание
+            task = self._running[0]
+            task.executed.disconnect()  # конец задачи не трогает выгруженный модуль
+            task.cancel()
+            task.waitForFinished(60000)
+            task._keep = self._running
             self._running = None
         if self.dialog is not None:
             self.dialog.cleanup()
-            self.dialog.close()
+            self.iface.removeDockWidget(self.dialog)
             # сразу, не deleteLater: отложенное удаление после закрытия главного окна
             # роняло QGIS 4 в ~QDialog (тест test_button_and_menu, 29.11.2026)
             sip.delete(self.dialog)
@@ -109,14 +116,14 @@ class SzzParcelsPlugin:
             from .dialog import SzzDialog
 
             self.dialog = SzzDialog(self.iface, self.start, self.load_nspd,
-                                    enterprise_callback=self.load_enterprise)
+                                    enterprise_callback=self.load_enterprise, stop_callback=self.stop)
+            self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dialog)
         self.dialog.show()
         self.dialog.raise_()
-        self.dialog.activateWindow()
 
     def start(self, params, dialog=None, algorithm_id=ALGORITHM, description=TITLE, done=None):
         if self._running is not None:
-            self.message("Расчёт ещё идёт — ход виден внизу окна QGIS.")
+            self.message("Расчёт ещё идёт — ход виден внизу панели модуля.")
             return
         algorithm = QgsApplication.processingRegistry().createAlgorithmById(algorithm_id)
         context = QgsProcessingContext()
@@ -129,10 +136,15 @@ class SzzParcelsPlugin:
         self._running = (task, context, feedback, params)
         task.executed.connect(done or self.finished)
         if dialog is not None:
-            dialog.run_button.setEnabled(False)
-            dialog.nspd_button.setEnabled(False)
-            dialog.cad_button.setEnabled(False)
+            feedback.progressChanged.connect(dialog.set_progress)
+            dialog.set_running(True, description)
         QgsApplication.taskManager().addTask(task)
+
+    def stop(self):
+        """«Остановить» в панели: отменить фоновую задачу (сообщение — в обработчике её конца)."""
+        if self._running is not None:
+            self._running[2].cancel()
+            self._running[0].cancel()
 
     def load_nspd(self, params, dialog=None):
         self.start(params, dialog, NSPD_ALGORITHM, "Загрузка участков с НСПД", self.nspd_finished)
@@ -144,8 +156,7 @@ class SzzParcelsPlugin:
     def _take_running(self):
         running, self._running = self._running, None
         if self.dialog is not None:
-            self.dialog.run_button.setEnabled(self.dialog.error is None)
-            self.dialog.update_nspd_button()
+            self.dialog.set_running(False)
         return running
 
     def _make_map(self, params, layers, zone, from_enterprise, distance, path, szz_size=None,
@@ -304,7 +315,7 @@ class SzzParcelsPlugin:
         extent.grow(0.5 * max(extent.width(), extent.height()))
         canvas.setExtent(extent)
         canvas.refresh()
-        text = "Граница предприятия загружена с НСПД: слой «{}», выбран в окне.".format(layer.name())
+        text = "Граница предприятия загружена с НСПД: слой «{}», выбран в панели.".format(layer.name())
         if results.get("MISSING"):
             text += " Не найдены (или без границ): {}.".format(results["MISSING"])
         self.message(text, Qgis.MessageLevel.Success if not results.get("MISSING")

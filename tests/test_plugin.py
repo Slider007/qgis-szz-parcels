@@ -51,7 +51,7 @@ from qgis.core import (  # noqa: E402
 from qgis.gui import QgsMapCanvas, QgsRubberBand  # noqa: E402
 from qgis.PyQt import sip  # noqa: E402
 from qgis.PyQt.QtCore import QDate, QEvent, Qt  # noqa: E402
-from qgis.PyQt.QtWidgets import QMainWindow, QMenu, QToolBar  # noqa: E402
+from qgis.PyQt.QtWidgets import QDockWidget, QGroupBox, QMainWindow, QMenu, QToolBar  # noqa: E402
 
 app = QgsApplication([], True, PROFILE)
 if os.environ.get("QGIS_PREFIX_PATH"):
@@ -1220,6 +1220,8 @@ class Iface:
     def pluginMenu(self): return self.plugin_menu
     def addPluginToMenu(self, m, a): self.menu.append((m, a.text()))
     def removePluginMenu(self, m, a): self.menu.remove((m, a.text()))
+    def addDockWidget(self, area, dock): self.window.addDockWidget(area, dock)
+    def removeDockWidget(self, dock): self.window.removeDockWidget(dock)
 
 
 def toolbars(iface):
@@ -1237,6 +1239,8 @@ class PluginTest(unittest.TestCase):
         self.registry = QgsApplication.processingRegistry()
         self.registry.removeProvider(PROVIDER)
         self.iface = Iface()
+        # панель видима, только когда видно главное окно (как в настоящем QGIS)
+        self.iface.window.show()
         registry_algorithm.GEOCODE = fake_geocode(23)  # окно запускает алгоритм — без сети
         self.plugin = szz_parcels.classFactory(self.iface)
         self.plugin.initProcessing()  # так делает QGIS до initGui() при hasProcessingProvider=yes
@@ -1353,15 +1357,70 @@ class PluginTest(unittest.TestCase):
         app.processEvents()
         self.assertTrue(dialog.zones_box.isVisible())
         body = dialog.scroll.widget()
+        boxes = [b for b in body.findChildren(QGroupBox) if b.parent() is body]
+
+        def bottom():
+            return max(b.geometry().bottom() for b in boxes if b.isVisible())
+
         dialog.same.setChecked(True)
         app.processEvents()
         self.assertFalse(dialog.zones_box.isVisible())
-        # вопрос о зонах не оставил пустого места: содержимое не растянуто сверх нужного
-        self.assertLessEqual(body.height(), body.sizeHint().height() + 5)
+        # вопрос о зонах не оставил пустого места: группы прижаты кверху, а не растянуты по панели
+        self.assertLessEqual(bottom(), body.sizeHint().height() + 5)
         dialog.same.setChecked(False)
         app.processEvents()
         self.assertTrue(dialog.zones_box.isVisible())
-        self.assertLessEqual(body.height(), body.sizeHint().height() + 5)
+        self.assertLessEqual(bottom(), body.sizeHint().height() + 5)
+
+    def test_unload_during_task(self):
+        """Модуль выгрузили (выключили, обновили) во время расчёта — QGIS не падает, конец задачи
+        не трогает удалённую панель (QGIS 4 падал: провайдер убирался при живом алгоритме)."""
+        dialog = self.open()
+        dialog.same.setChecked(True)
+        dialog.update_preview()
+        dialog._run()
+        self.assertIsNotNone(self.plugin._running)
+        self.plugin.unload()
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertIsNone(self.plugin.dialog)
+        self.assertIsNone(self.plugin._running)
+        self.assertEqual(self.iface.bar.messages, [])  # выгруженный модуль на конец задачи не отвечает
+        self.plugin.initGui()  # tearDown выгружает ещё раз
+
+    def test_panel_right_of_map_and_not_modal(self):
+        """Панель справа от карты, не модальная: при ней работают карта и выделение."""
+        dialog = self.open()
+        self.assertIsInstance(dialog, QDockWidget)
+        self.assertEqual(self.iface.window.dockWidgetArea(dialog), Qt.DockWidgetArea.RightDockWidgetArea)
+        self.assertFalse(dialog.isModal())
+        self.assertIsNone(app.activeModalWidget())
+        self.szz.selectByIds([1])  # выделение на карте при открытой панели — подхватывается
+        app.processEvents()
+        self.assertIn("(1)", dialog.zone_selected.text())
+
+    def test_stop_button_cancels_task(self):
+        """Во время расчёта «Сформировать» — «Остановить» с ходом задачи; по нажатию — отмена."""
+        dialog = self.open()
+        dialog.same.setChecked(True)
+        dialog.update_preview()
+        dialog._run()
+        self.assertTrue(dialog.running)
+        self.assertEqual(dialog.run_button.text(), "Остановить")
+        self.assertTrue(dialog.run_button.isEnabled())
+        self.assertFalse(dialog.nspd_button.isEnabled())
+        self.assertFalse(dialog.progress.isHidden())
+        dialog._layers_changed()  # смена слоя во время расчёта не включает загрузки с НСПД
+        self.assertFalse(dialog.nspd_button.isEnabled())
+        dialog.run_button.click()
+        self.wait()
+        self.assertIn("Расчёт отменён.", [text for text, _ in self.iface.bar.messages])
+        self.assertFalse(dialog.running)
+        self.assertEqual(dialog.run_button.text(), "Сформировать")
+        self.assertTrue(dialog.progress.isHidden())
+        self.assertTrue(dialog.run_button.isEnabled())
 
 
     def test_checkbox_texts_not_clipped(self):
@@ -2011,12 +2070,16 @@ class PluginTest(unittest.TestCase):
         # сигналы слоёв отключены: выделение не перезапускает подсветку
         self.szz.selectByIds([1])
         self.assertFalse(dialog._timer.isActive())
-        # Esc (reject) — тоже без следов
+        # панель скрыта из меню «Вид → Панели» (как крестиком) — без следов, показана — подсветка снова
         dialog = self.open()
-        dialog.show()
         self.assertTrue(bands(self.iface))
-        dialog.reject()
+        dialog.toggleViewAction().trigger()
+        app.processEvents()
         self.assertEqual(bands(self.iface), [])
+        dialog.toggleViewAction().trigger()
+        app.processEvents()
+        dialog.update_preview()
+        self.assertTrue(bands(self.iface))
         self.open()
         self.plugin.unload()
         self.assertEqual(bands(self.iface), [])

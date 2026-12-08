@@ -1,4 +1,4 @@
-"""Окна модуля для снимков: qgis-ui-review/scripts/ui_snap.py (светлая/тёмная тема, крупный шрифт, минимум).
+"""Панель модуля для снимков: qgis-ui-review/scripts/ui_snap.py (светлая/тёмная тема, крупный шрифт, минимум).
 
 Состояния — как их видит сотрудник: пустой проект, СЗЗ слоем с вопросом о зонах, «СЗЗ совпадает с границей»,
 ошибка (незамкнутая граница из чертежа).
@@ -85,6 +85,10 @@ def windows():
         else:
             _project(closed)
         dialog = SzzDialog(iface, lambda params, d=None: None, lambda params, d=None: None)
+        # панель — отдельно от главного окна, в типичный размер панели справа от карты
+        dialog.setParent(None)
+        dialog.setFloating(True)
+        dialog.resize(dialog.minimumSizeHint().width(), 900)
         dialog.xlsx_on.setChecked(True)
         dialog.docx_on.setChecked(True)
         dialog.same.setChecked(same)
